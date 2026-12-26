@@ -3,10 +3,13 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/gentleman-programming/gentle-ai/v5/internal/reviewtransaction"
@@ -167,19 +170,80 @@ func canonicalReviewCLITempDir(t *testing.T) string {
 	return dir
 }
 
+var (
+	reviewCLIRepoTemplateOnce sync.Once
+	reviewCLIRepoTemplateDir  string
+	reviewCLIRepoTemplateErr  error
+)
+
+// initReviewCLIRepo gives each test a private copy of one committed template
+// repository, so only the first caller in the binary pays for the git processes.
 func initReviewCLIRepo(t *testing.T) string {
 	t.Helper()
-	repo := canonicalReviewCLITempDir(t)
-	runReviewCLIGit(t, repo, "init", "-q")
-	runReviewCLIGit(t, repo, "config", "user.email", "test@example.com")
-	runReviewCLIGit(t, repo, "config", "user.name", "Test")
-	runReviewCLIGit(t, repo, "config", "core.autocrlf", "false")
-	if err := os.WriteFile(filepath.Join(repo, "tracked.txt"), []byte("base\n"), 0o644); err != nil {
-		t.Fatal(err)
+	reviewCLIRepoTemplateOnce.Do(buildReviewCLIRepoTemplate)
+	if reviewCLIRepoTemplateErr != nil {
+		t.Fatalf("review CLI repo template: %v", reviewCLIRepoTemplateErr)
 	}
-	runReviewCLIGit(t, repo, "add", "tracked.txt")
-	runReviewCLIGit(t, repo, "commit", "-qm", "base")
+	repo := canonicalReviewCLITempDir(t)
+	if err := copyReviewCLIRepoTemplate(repo); err != nil {
+		t.Fatalf("copy review CLI repo template: %v", err)
+	}
 	return repo
+}
+
+// buildReviewCLIRepoTemplate records the directory before filling it, so
+// TestMain removes it even when a git command fails. The commit starts no
+// background maintenance, which could change the template during a copy.
+func buildReviewCLIRepoTemplate() {
+	template, err := os.MkdirTemp("", "gentle-ai-review-cli-repo-*")
+	if err != nil {
+		reviewCLIRepoTemplateErr = err
+		return
+	}
+	reviewCLIRepoTemplateDir = template
+	if reviewCLIRepoTemplateErr = os.WriteFile(filepath.Join(template, "tracked.txt"), []byte("base\n"), 0o644); reviewCLIRepoTemplateErr != nil {
+		return
+	}
+	for _, args := range [][]string{
+		{"init", "-q"},
+		{"config", "user.email", "test@example.com"},
+		{"config", "user.name", "Test"},
+		{"config", "core.autocrlf", "false"},
+		{"add", "tracked.txt"},
+		{"-c", "maintenance.auto=false", "commit", "-qm", "base"},
+	} {
+		if output, err := exec.Command("git", append([]string{"-C", template}, args...)...).CombinedOutput(); err != nil {
+			reviewCLIRepoTemplateErr = fmt.Errorf("git %v: %w: %s", args, err, output)
+			return
+		}
+	}
+}
+
+// copyReviewCLIRepoTemplate keeps each file's permission bits. os.CopyFS would
+// make Git's read-only objects writable.
+func copyReviewCLIRepoTemplate(repo string) error {
+	return filepath.WalkDir(reviewCLIRepoTemplateDir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || path == reviewCLIRepoTemplateDir {
+			return err
+		}
+		relative, err := filepath.Rel(reviewCLIRepoTemplateDir, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(repo, relative)
+		if entry.IsDir() {
+			return os.Mkdir(target, 0o777)
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		content, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(target, content, info.Mode().Perm())
+	})
 }
 
 func runReviewCLIGit(t *testing.T, repo string, args ...string) string {

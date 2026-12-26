@@ -194,6 +194,9 @@ func TestMain(m *testing.M) {
 	telemetry.DefaultSpawn = telemetryTestSpawnRecorder.Spawn
 
 	code := m.Run()
+	if reviewCLIRepoTemplateDir != "" {
+		_ = os.RemoveAll(reviewCLIRepoTemplateDir)
+	}
 	_ = os.RemoveAll(testHome)
 	os.Exit(code)
 }
